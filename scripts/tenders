@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Discover and track tenders in a procurement workspace."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zoneinfo import ZoneInfo
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ALMATY = ZoneInfo("Asia/Almaty")
+STATES = ("review", "selecting", "submitted", "won", "lost", "giveup")
+STATE_ALIASES = {"unwin": "lost"}
+STATE_CHOICES = (*STATES, *STATE_ALIASES)
+PLATFORMS = ("goszakup", "samruk")
+TRANSITIONS = {
+    "review": {"selecting", "giveup"},
+    "selecting": {"review", "submitted", "giveup"},
+    "submitted": {"won", "lost"},
+}
+IDENTIFIER = re.compile(r"[0-9](?:[^\W_]|[.-])*")
+
+
+def normalize_state(state):
+    if state is None:
+        return None
+    return STATE_ALIASES.get(state, state)
+
+
+def resolve_workspace(workspace):
+    root = workspace.expanduser().resolve() if workspace is not None else Path.cwd().resolve()
+    if workspace is not None and not root.is_dir():
+        raise ValueError(f"Workspace directory does not exist: {root}")
+    return root
+
+
+@contextmanager
+def workspace_lock(root):
+    with (root / ".tenders.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def keywords_from_rules(root, platform="goszakup"):
+    rules = root / "selecting.md"
+    if not rules.is_file():
+        rules = root / "selecting rule.md"
+    content = rules.read_text(encoding="utf-8")
+    if not content.startswith("---\n"):
+        raise ValueError(f"{rules.name} must start with YAML front matter defining keywords")
+    settings, end, _ = content.removeprefix("---\n").partition("\n---")
+    if not end:
+        raise ValueError(f"{rules.name} must terminate front matter with ---")
+
+    sections = {}
+    current = None
+    for line in settings.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" ") and line.rstrip().endswith(":"):
+            current = line.rstrip()[:-1].strip()
+            sections.setdefault(current, [])
+        elif current and line.startswith("  - "):
+            item = line.removeprefix("  - ").strip()
+            if item:
+                sections[current].append(item)
+
+    key = "samruk_keywords" if platform == "samruk" and sections.get("samruk_keywords") else "keywords"
+    keywords = sections.get(key) or []
+    if not keywords:
+        raise ValueError(f"{rules.name} must define {key} entries between --- lines")
+    return keywords
+
+
+def default_platform(root):
+    name = root.name.lower()
+    if name in ("samruk-kazyna", "samruk"):
+        return "samruk"
+    if name in ("goszakup", "gov"):
+        return "goszakup"
+    return "goszakup"
+
+
+def samruk_search_script(root):
+    for candidate in (
+        SCRIPT_DIR / "samruk-search.py",
+        root / "samruk-search.py",
+        root.parent / "samruk-kazyna" / "samruk-search.py",
+    ):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError("Could not locate samruk-search.py")
+
+
+def zakup_cli():
+    local = SCRIPT_DIR / "zakup"
+    return str(local) if local.is_file() else "zakup"
+
+
+def resolve_profile(root, name):
+    for base in (root, root.parent / "goszakup", SCRIPT_DIR):
+        profile = base / "profiles" / f"{name}.txt"
+        if profile.is_file():
+            return profile
+    return root / "profiles" / f"{name}.txt"
+
+
+def resolve_platform(args, root):
+    samruk_only = bool(args.radar or args.match or args.announcement or args.status or args.details)
+    platform = args.platform
+    if platform is None:
+        return "samruk" if samruk_only else default_platform(root)
+    if platform == "goszakup" and args.match:
+        raise ValueError("--match is only supported with --platform samruk")
+    if platform == "goszakup" and args.radar:
+        raise ValueError("--radar is only supported with --platform samruk")
+    return platform
+
+
+def discover(args, root):
+    platform = resolve_platform(args, root)
+    if args.announcement:
+        keywords = []
+        profile_keywords = []
+    elif args.profile:
+        profile = resolve_profile(root, args.profile)
+        profile_keywords = [
+            line.strip() for line in profile.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+    else:
+        profile_keywords = []
+    if args.profile and not profile_keywords:
+        raise ValueError(f"Empty keyword profile: {args.profile}")
+    if not args.announcement:
+        keywords = list(dict.fromkeys(args.keyword or profile_keywords or keywords_from_rules(root, platform)))
+    if args.radar:
+        command = [str(samruk_search_script(root)), "--all-status", "--limit", str(args.limit), "--jobs", str(args.jobs)]
+        if args.status:
+            command.extend(["--status", args.status])
+        for announcement in args.announcement or []:
+            command.extend(["--announcement", str(announcement)])
+        if args.details:
+            command.append("--details")
+
+        def show_radar(row):
+            status = row["status"]
+            if row["status_label"] != status:
+                status = f"{status} ({row['status_label']})"
+            deadline = row["deadline"] or (
+                f"Обсуждение до {row['discussion_deadline']}" if row["discussion_deadline"] else "—"
+            )
+            if row.get("acceptance_start"):
+                deadline = f"Начало {row['acceptance_start']}; до {deadline}"
+            print(f"{row['announcement']}\t{status}\t{row['amount_kzt']}\t{row['buyer'] or '—'}\t{row['title']}\t{deadline}\t{row['url']}", flush=True)
+
+        returncode, count, _ = stream_results([*command, "--stream", "--", *keywords], show_radar)
+        print(f"Radar results: {count}.", flush=True)
+        raise SystemExit(returncode)
+    if platform == "goszakup":
+        command = [zakup_cli(), "find", "--workspace", str(root)]
+        if args.profile or args.keyword:
+            command.extend(["--strict", "--per-keyword"])
+    else:
+        command = [str(samruk_search_script(root)), "--jobs", str(args.jobs)]
+        if not (args.profile or args.keyword):
+            command.append("--works-only")
+        for term in args.match:
+            command.extend(["--match", term])
+    if platform != "goszakup" or args.profile or args.keyword:
+        returncode, count, saved = stream_results(
+            [*command, "--stream", "--limit", str(args.limit), "--", *keywords],
+            lambda row: save_discovered(root, row),
+        )
+        print(f"New candidates: {saved}. Results received: {count}.", flush=True)
+        raise SystemExit(returncode)
+    result = subprocess.run(
+        [*command, "--limit", str(args.limit), "--", *keywords],
+        check=False,
+        stdout=subprocess.PIPE,
+        encoding="utf-8",
+        timeout=max(300, len(keywords) * 1100),
+    )
+    if result.returncode not in (0, 2) or not result.stdout.strip():
+        result.check_returncode()
+    return json.loads(result.stdout), result.returncode
+
+
+def save_discovered(root, row):
+    saved = save_candidates(root, [row], summary=False)
+    title = row.get("title")
+    if row.get("lot_title") and row["lot_title"] != title:
+        title = f"{title} — {row['lot_title']}"
+    print(f"{row['announcement']} / {row['lot']} | {row.get('budget_kzt')} KZT | "
+          f"{row.get('deadline_almaty')} | {title} | {row.get('url')}", flush=True)
+    if row.get("tru_code") or row.get("characteristics"):
+        print(f"  TRU: {row.get('tru_code')} | quantity: {row.get('quantity')} | unit: {row.get('unit_price_kzt')} KZT | "
+              f"{', '.join(row.get('characteristics') or [])}", flush=True)
+    return len(saved)
+
+
+def stream_results(command, on_result):
+    count = saved = 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, encoding="utf-8") as process:
+        try:
+            for line in process.stdout:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                saved += on_result(row) or 0
+                count += 1
+            returncode = process.wait()
+        except BaseException:
+            process.terminate()
+            raise
+    return returncode, count, saved
+
+
+def inspect_lots(args, root):
+    command = [str(samruk_search_script(root)), "--jobs", str(args.jobs), "--stream"]
+    for identifier in args.lot or []:
+        command.extend(["--lot", str(identifier)])
+    for identifier in args.announcement or []:
+        command.extend(["--announcement-lots", str(identifier)])
+    for term in args.match:
+        command.extend(["--match", term])
+
+    def show(row):
+        print(json.dumps(row, ensure_ascii=False), flush=True)
+
+    returncode, count, _ = stream_results(command, show)
+    print(f"Inspected {count} lots.", file=sys.stderr, flush=True)
+    raise SystemExit(returncode)
+
+
+def record_id(lot):
+    parts = [str(lot.get(field) or "").upper() for field in ("announcement", "lot")]
+    if not all(IDENTIFIER.fullmatch(part) for part in parts):
+        raise ValueError("Each candidate must have a valid announcement and lot ID")
+    return "_".join(parts)
+
+
+def existing_record(root, identifier):
+    return next(
+        (root / state / identifier for state in STATES if (root / state / identifier).exists()),
+        None,
+    )
+
+
+def save_candidates(root, lots, summary=True):
+    if not isinstance(lots, list) or not all(isinstance(lot, dict) for lot in lots):
+        raise ValueError("Expected a JSON array of candidate objects")
+    candidates = [(record_id(lot), lot) for lot in lots]
+    saved = []
+    with workspace_lock(root):
+        review_dir = root / "review"
+        review_dir.mkdir(exist_ok=True)
+        for identifier, lot in candidates:
+            if existing_record(root, identifier):
+                continue
+            target = review_dir / identifier
+            with TemporaryDirectory(prefix=".candidate-", dir=root) as directory:
+                staged = Path(directory) / identifier
+                staged.mkdir()
+                (staged / "docs").mkdir()
+                (staged / "lot.json").write_text(
+                    json.dumps(lot, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                staged.rename(target)
+            saved.append(target.relative_to(root))
+    for path in saved:
+        print(path, flush=True)
+    if summary:
+        print(f"New candidates: {len(saved)}. Results received: {len(lots)}.", flush=True)
+    return saved
+
+
+def move_record(args, root):
+    identifier = record_id({"announcement": args.announcement, "lot": args.lot})
+    target_state = normalize_state(args.state)
+    evidence = args.evidence.strip()
+    if not evidence:
+        raise ValueError("--evidence must identify the supporting document, protocol, or decision")
+    if target_state == "selecting" and not (args.no_specialists and args.no_material_resources):
+        raise ValueError("Selecting requires --no-specialists and --no-material-resources")
+
+    with workspace_lock(root):
+        record = existing_record(root, identifier)
+        if not record:
+            raise ValueError(f"No tracked record for {identifier}")
+        source = record.parent.name
+        if target_state not in TRANSITIONS.get(source, set()):
+            raise ValueError(f"Cannot move a record from {source} to {target_state}")
+        if target_state == "selecting":
+            evidence += " | Confirmed: neither qualification requirement is present."
+        entry = {
+            "at": datetime.now(ALMATY).isoformat(),
+            "from": source,
+            "to": target_state,
+            "evidence": evidence,
+        }
+        with (record / "history.jsonl").open("a", encoding="utf-8") as history:
+            history.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        target_dir = root / target_state
+        target_dir.mkdir(exist_ok=True)
+        target = target_dir / identifier
+        record.rename(target)
+    print(target.relative_to(root))
+
+
+def parse_args():
+    workspace_parent = argparse.ArgumentParser(add_help=False)
+    workspace_parent.add_argument(
+        "--workspace", type=Path, default=argparse.SUPPRESS,
+        help="procurement workspace directory (default: current working directory)",
+    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--workspace", type=Path, default=None,
+        help="procurement workspace directory (default: current working directory)",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    search = commands.add_parser("discover", parents=[workspace_parent], help="search a platform and save candidates in review")
+    search.add_argument(
+        "--platform", "--source", dest="platform", choices=PLATFORMS,
+        help="procurement platform override (auto-detected from workspace folder name)",
+    )
+    search.add_argument("--keyword", action="append", help="override workspace keywords; repeat as needed")
+    search.add_argument("--profile", help="keyword profile: profiles/NAME.txt (e.g. relay-protection)")
+    search.add_argument("--radar", action="store_true",
+                        help="Samruk-Kazyna: list announcements in ANY status (preliminary discussion, closed) as info; saves nothing")
+    search.add_argument("--announcement", action="append", type=int, help="radar: directly verify known announcement IDs (repeatable)")
+    search.add_argument("--status", help="radar: official advert status code")
+    search.add_argument("--details", action="store_true", help="radar: retrieve each advert buyer and discussion dates")
+    search.add_argument("--limit", type=int, default=25, help="maximum results per keyword for explicit keywords or profiles")
+    search.add_argument("--match", action="append", default=[], help="Samruk: match any technical phrase/model/TRU within lots found by indexed keywords")
+    search.add_argument("--jobs", type=int, choices=range(1, 4), default=2, help="Samruk concurrent browser sessions (default: 2)")
+    inspect = commands.add_parser("inspect", parents=[workspace_parent], help="Samruk: retrieve exact lot facts and technical characteristics in any status")
+    ids = inspect.add_mutually_exclusive_group(required=True)
+    ids.add_argument("--lot", action="append", type=int, help="direct lot ID (repeatable)")
+    ids.add_argument("--announcement", action="append", type=int, help="inspect lots within an announcement (repeatable)")
+    inspect.add_argument("--match", action="append", default=[], help="filter announcement lots by technical phrase/model/TRU")
+    inspect.add_argument("--jobs", type=int, choices=range(1, 4), default=2)
+    import_command = commands.add_parser("import", parents=[workspace_parent], help="save a JSON array of candidates in review")
+    import_command.add_argument("file", type=Path, help="records containing announcement and lot IDs")
+    listing = commands.add_parser("list", parents=[workspace_parent], help="show tracked record paths")
+    listing.add_argument("state", nargs="?", choices=STATE_CHOICES)
+    move = commands.add_parser("move", parents=[workspace_parent], help="record a verified change of state")
+    move.add_argument("announcement")
+    move.add_argument("lot")
+    move.add_argument("state", choices=STATE_CHOICES)
+    move.add_argument("--evidence", required=True, help="document reference, protocol, or decision")
+    move.add_argument("--no-specialists", action="store_true", help="confirm absence of a staff requirement")
+    move.add_argument("--no-material-resources", action="store_true", help="confirm absence of a resources requirement")
+    args = parser.parse_args()
+    if args.command == "discover":
+        if args.limit < 1:
+            parser.error("--limit must be positive")
+        if args.match and (args.radar or not (args.keyword or args.profile)):
+            parser.error("--match requires an explicit keyword or profile, without --radar")
+        if (args.status or args.details or args.announcement) and not args.radar:
+            parser.error("--status, --details and --announcement require --radar")
+        if args.announcement and (args.keyword or args.profile or args.status or any(i < 1 for i in args.announcement)):
+            parser.error("--announcement accepts positive IDs without keywords, a profile or a status filter")
+    if args.command == "inspect" and (any(i < 1 for i in args.lot or args.announcement) or (args.match and args.lot)):
+        parser.error("positive IDs required; --match applies only to announcement inspection")
+    return args
+
+
+def main():
+    args = parse_args()
+    try:
+        root = resolve_workspace(args.workspace)
+        if args.command == "discover":
+            candidates, returncode = discover(args, root)
+            save_candidates(root, candidates)
+            if returncode:
+                sys.exit(returncode)
+        elif args.command == "inspect":
+            inspect_lots(args, root)
+        elif args.command == "import":
+            save_candidates(root, json.loads(args.file.read_text(encoding="utf-8")))
+        elif args.command == "list":
+            states = (normalize_state(args.state),) if args.state else STATES
+            for state in states:
+                state_dir = root / state
+                if not state_dir.is_dir():
+                    continue
+                for record in sorted(state_dir.iterdir()):
+                    if record.is_dir():
+                        print(record.relative_to(root))
+        else:
+            move_record(args, root)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"Tender workspace: {error}")
+
+
+if __name__ == "__main__":
+    main()

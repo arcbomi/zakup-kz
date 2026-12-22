@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Find and review Zakup lots, sign in, and check applications or awards."""
+
+import argparse
+import getpass
+import io
+import json
+import re
+import socket
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import urlopen
+from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
+
+from zakup_eurasiantech import (
+    TABS as ET_TABS,
+    brief_purchase as et_brief_purchase,
+    find_lots as et_find_lots,
+    search_url as et_search_url,
+)
+from zakup_login import login
+from zakup_public import (
+    ORIGIN,
+    find_lots,
+    lot_summary,
+    procurement_workspace,
+    prune_selecting,
+    public_json,
+    resolve_lot,
+)
+
+# Fallback document group IDs when group names are absent/unrecognized:
+# 1006/1043: contract (ЗЦП/ОИ); 1007/1008/1015/1044: spec (ЗЦП/ОИ/other methods).
+DOC_GROUPS = {
+    1006: "contract",
+    1007: "spec",
+    1008: "spec",
+    1015: "spec",
+    1043: "contract",
+    1044: "spec",
+}
+SPEC_GROUP_NAMES = ("техническая спецификация", "техникалық ерекшелік")
+CONTRACT_GROUP_NAMES = ("проект договора", "шарт жобасы")
+BID_SECURITY_GROUP_NAMES = ("обеспечение заявки", "өтінімді қамтамасыз ету")
+STATUS_CODE = """
+async page => {
+    const check = await page.context().newPage();
+    try {
+        const application = check.waitForResponse(response => {
+            const url = new URL(response.url());
+            return url.origin === target.origin &&
+                url.pathname === "/api/v1/applications/" + applicationId &&
+                response.request().method() === "GET";
+        }, {timeout: 25000}).catch(() => null);
+        const login = check.waitForURL(url =>
+            url.origin === target.origin && url.pathname.startsWith("/sso"),
+            {timeout: 25000}
+        ).then(() => null, () => null);
+        await check.goto(target.href, {waitUntil: "commit", timeout: 25000}).catch(() => null);
+        const response = await Promise.race([application, login]);
+        if (!response) {
+            const redirected = new URL(check.url()).pathname.startsWith("/sso");
+            return {error: redirected ? "Sign in to Zakup in this browser session." :
+                "The portal did not return an application status."};
+        }
+        if (response.status() === 401)
+            return {error: "Sign in to Zakup in this browser session."};
+        if (!response.ok())
+            return {error: "Application read returned HTTP " + response.status() + "."};
+
+        const data = await response.json();
+        if (String(data.application_id) !== applicationId ||
+            String(data.announcement_id) !== announcementId ||
+            typeof data.status !== "string" || !data.status)
+            return {error: "The portal response did not verify the requested application."};
+
+        return {
+            announcement_id: data.announcement_id,
+            application_id: data.application_id,
+            status: data.status,
+            status_code: data.status_code,
+            status_name: data.status_name,
+            actions: data.actions || null
+        };
+    } finally {
+        await check.close();
+    }
+}
+"""
+
+
+def numeric_id(value):
+    if not re.fullmatch(r"[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("use the numeric portal ID")
+    return value
+
+
+def application_status(args):
+    url = (
+        f"{ORIGIN}/cabinet/purchase/announcements/{args.announcement}/apply"
+        f"?step=5&id={args.application}"
+    )
+    code = (
+        "async page => {"
+        f"const target = new URL({json.dumps(url)});"
+        f"const announcementId = {json.dumps(args.announcement)};"
+        f"const applicationId = {json.dumps(args.application)};"
+        f"return ({STATUS_CODE})(page);"
+        "}"
+    )
+    try:
+        run = subprocess.run(
+            ["playwright-cli", f"-s={args.session}", "--raw", "run-code", code],
+            capture_output=True, text=True, timeout=45, check=True,
+        )
+        result = json.loads(run.stdout)
+    except FileNotFoundError:
+        sys.exit("playwright-cli is required.")
+    except subprocess.TimeoutExpired:
+        sys.exit("Timed out while checking Zakup.")
+    except (subprocess.CalledProcessError, ValueError):
+        sys.exit("Unable to read Zakup. Check that the Playwright session is open.")
+    if not isinstance(result, dict):
+        sys.exit("Unexpected portal response.")
+    if "error" in result:
+        sys.exit(result["error"])
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def unified_documents(lot):
+    announcement = numeric_id(str(lot["announcement_id"]))
+    documents = {"spec": [], "contract": []}
+    try:
+        groups = public_json(f"announcements/{announcement}/general-files/")
+    except HTTPError as error:
+        if error.code == 404 or error.code >= 500:
+            return documents, None
+        raise
+    bid_security_required = None
+    for group in groups:
+        group_meta = group.get("group") or {}
+        group_id = group_meta.get("id")
+        names = " ".join(
+            " ".join(str(group_meta.get(key) or "").split())
+            for key in ("name", "name_ru", "name_kk")
+        ).casefold()
+        if group_id == 1634 or any(label in names for label in BID_SECURITY_GROUP_NAMES):
+            bid_security_required = group.get("is_require_suppliers")
+        if any(label in names for label in SPEC_GROUP_NAMES):
+            kind = "spec"
+        elif any(label in names for label in CONTRACT_GROUP_NAMES):
+            kind = "contract"
+        else:
+            kind = DOC_GROUPS.get(group_id)
+        if kind is None:
+            continue
+        for entry in group.get("files") or []:
+            linked_lot = entry.get("lot")
+            file = entry.get("file")
+            if file and (linked_lot is None or str(linked_lot["id"]) == str(lot["id"])):
+                documents[kind].append({"name": file["filename"], "url": file["file_url"]})
+    return documents, bid_security_required
+
+
+def tender_documents(lot):
+    return unified_documents(lot)
+
+
+class DownloadError(Exception):
+    pass
+
+
+def document_bytes(document):
+    url = document["url"]
+    parts = urlsplit(url)
+    # Allow *.goszakup.gov.kz ONLY for direct file download URLs (/files/download_file/...)
+    # returned by zakup.gov.kz's unified API (general-files/).
+    # Never use legacy portals for search, browsing, cabinet navigation, or scraping.
+    is_unified = parts.hostname == "zakup.gov.kz"
+    is_file_cdn = bool(
+        parts.hostname
+        and (parts.hostname == "goszakup.gov.kz" or parts.hostname.endswith(".goszakup.gov.kz"))
+        and parts.path.startswith("/files/download_file/")
+    )
+    if parts.scheme != "https" or not (is_unified or is_file_cdn):
+        raise ValueError(f"Unexpected document host or legacy portal URL: {url}")
+    # File CDN behind zakup.gov.kz can be slow and flaky, so retry with growing timeouts.
+    last = None
+    for timeout in (30, 60, 90):
+        try:
+            with urlopen(url, timeout=timeout) as response:
+                return response.read()
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            last = error
+            if isinstance(error, HTTPError) and error.code < 500:
+                break
+    raise DownloadError(f"Could not download {url} ({last}). Host {parts.hostname} may be down.")
+
+
+def legacy_doc_text(content):
+    # Binary .doc (OLE2): prefer antiword/catdoc/soffice, else pull text from the
+    # WordDocument stream with olefile.
+    for tool in (["antiword", "-"], ["catdoc", "-w", "-"]):
+        try:
+            proc = subprocess.run(tool, input=content, capture_output=True, timeout=30)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.decode("utf-8", "replace").strip()
+        except FileNotFoundError:
+            continue
+    try:
+        import olefile
+    except ImportError:
+        sys.exit("Legacy .doc extraction needs antiword, catdoc or `pip install olefile`.")
+    ole = olefile.OleFileIO(io.BytesIO(content))
+    word = ole.openstream("WordDocument").read()
+    fib_flags = int.from_bytes(word[10:12], "little")
+    fc_min, fc_mac = int.from_bytes(word[24:28], "little"), int.from_bytes(word[28:32], "little")
+    if fib_flags & 0x4000 or not fc_mac:
+        pass
+    body = word[fc_min:fc_mac] if fc_mac > fc_min else word
+    for codec in ("utf-16-le", "cp1251"):
+        text = body.decode(codec, "ignore")
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text).replace("\r", "\n")
+        if len(re.findall(r"[А-Яа-яӘәҒғҚқҢңӨөҰұҮүІіЁё]", text)) > 50:
+            keep = [line for line in text.split("\n") if line.strip() and
+                    len(re.findall(r"[\w\s.,;:()«»\"'%/+\-–№!?]", line)) >= 0.9 * len(line)
+                    and not re.search(r"[\u0900-\u0dff\u0e00-\u0fff\u1000-\u1fff\u3000-\ufaff\ufffd]", line)]
+            return "\n".join(keep).strip()
+    return ""
+
+
+def detect_extension(content, filename=""):
+    suffix = Path(filename).suffix.lower() if filename else ""
+    safe_suffix = suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ""
+    if content.startswith(b"%PDF"):
+        return ".pdf"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if content.startswith(b"{\\rtf"):
+        return ".rtf"
+    if content.startswith(b"\xd0\xcf\x11\xe0"):
+        return safe_suffix if safe_suffix in {".doc", ".xls", ".ppt"} else ".doc"
+    if content.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        try:
+            with ZipFile(io.BytesIO(content)) as archive:
+                names = set(archive.namelist())
+            if "word/document.xml" in names:
+                return ".docx"
+            if "xl/workbook.xml" in names:
+                return ".xlsx"
+            if "ppt/presentation.xml" in names:
+                return ".pptx"
+        except BadZipFile:
+            pass
+        return safe_suffix or ".zip"
+    return safe_suffix or ".bin"
+
+
+def extract_text(content, filename=""):
+    if content.startswith(b"%PDF"):
+        try:
+            proc = subprocess.run(["pdftotext", "-layout", "-", "-"], input=content,
+                                  capture_output=True, check=True, timeout=20)
+        except FileNotFoundError:
+            sys.exit("PDF extraction requires pdftotext.")
+        return proc.stdout.decode().strip()
+    if content.startswith(b"\xd0\xcf\x11\xe0"):
+        ext = detect_extension(content, filename)
+        if ext != ".doc":
+            raise ValueError(f"Unsupported binary attachment format ({ext}); text extraction supports PDF, DOC, and DOCX only.")
+        return legacy_doc_text(content)
+    if content.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        try:
+            with ZipFile(io.BytesIO(content)) as archive:
+                if "word/document.xml" not in archive.namelist():
+                    ext = detect_extension(content, filename)
+                    raise ValueError(
+                        f"Unsupported archive attachment format ({ext}); text extraction supports PDF, DOC, and DOCX only."
+                    )
+                root = ElementTree.fromstring(archive.read("word/document.xml"))
+        except BadZipFile as error:
+            raise ValueError(f"Corrupt ZIP/DOCX attachment: {error}") from error
+        namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        lines = ("".join(node.text or "" for node in paragraph.iter(namespace + "t")).strip()
+                 for paragraph in root.iter(namespace + "p"))
+        return "\n".join(line for line in lines if line).strip()
+    ext = detect_extension(content, filename)
+    raise ValueError(
+        f"Unsupported attachment format ({ext}); text extraction supports PDF, DOC, and DOCX only."
+    )
+
+
+def document_text(document):
+    try:
+        return extract_text(document_bytes(document), document.get("name", ""))
+    except DownloadError as error:
+        sys.exit(str(error))
+
+
+def brief_lot(lot_number, kind, announcement=None, save_dir=None):
+    lot = resolve_lot(lot_number, announcement)
+    documents, bid_security_required = tender_documents(lot)
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        saved = {}
+        kinds = [kind] if kind else ["spec", "contract"]
+        for doc_kind in kinds:
+            saved[doc_kind] = []
+            for idx, document in enumerate(documents[doc_kind], 1):
+                try:
+                    raw = document_bytes(document)
+                except DownloadError as error:
+                    saved[doc_kind].append({"name": document["name"], "url": document["url"],
+                                            "error": str(error)})
+                    continue
+                ext = detect_extension(raw, document.get("name", ""))
+                stem = doc_kind if idx == 1 else f"{doc_kind}_{idx}"
+                raw_path = save_dir / f"{stem}{ext}"
+                raw_path.write_bytes(raw)
+                try:
+                    text = extract_text(raw, document.get("name", ""))
+                except (ValueError, BadZipFile, ElementTree.ParseError, subprocess.SubprocessError) as error:
+                    saved[doc_kind].append({
+                        "name": document["name"],
+                        "raw": str(raw_path),
+                        "extract_error": str(error),
+                    })
+                    continue
+                txt_path = save_dir / f"{stem}.txt"
+                txt_path.write_text(text, encoding="utf-8")
+                saved[doc_kind].append({
+                    "name": document["name"],
+                    "raw": str(raw_path),
+                    "text": str(txt_path),
+                    "chars": len(text),
+                    "lines": len(text.splitlines()),
+                })
+        print(json.dumps({**lot_summary(lot), "bid_security_required": bid_security_required,
+                          "saved": saved}, ensure_ascii=False))
+        return
+    if kind is None:
+        print(json.dumps({**lot_summary(lot), "bid_security_required": bid_security_required,
+                          "documents": documents}, ensure_ascii=False))
+        return
+    if not documents[kind]:
+        sys.exit(f"No public {kind} document for this lot. Open {lot_summary(lot)['url']}.")
+    printed = 0
+    last_error = None
+    for document in documents[kind]:
+        try:
+            content = document_text(document)
+        except ValueError as error:
+            last_error = error
+            print(f"Skipping {document['name']}: {error}", file=sys.stderr)
+            continue
+        if not content:
+            last_error = ValueError(f"No extractable text in {document['url']}. Open the file to review it.")
+            print(str(last_error), file=sys.stderr)
+            continue
+        print(f"{document['name']}\n{document['url']}\n{content}")
+        printed += 1
+    if not printed and last_error is not None:
+        sys.exit(str(last_error))
+
+
+CABINET_RESULTS_CODE = """
+async page => {
+    const tab = await page.context().newPage();
+    try {
+        await tab.goto(targetUrl, {waitUntil: "domcontentloaded", timeout: 25000});
+        if (new URL(tab.url()).pathname.startsWith("/sso")) {
+            return {error: "Sign in to Zakup in this browser session."};
+        }
+        await tab.getByRole("tab", {name: "Протоколы"}).waitFor({timeout: 15000});
+        await tab.getByRole("tab", {name: "Протоколы"}).click();
+        await tab.waitForTimeout(1800);
+        const protocols = await tab.locator("tbody tr").allInnerTexts();
+        let savedPdf = null;
+        if (saveDir) {
+            const dlBtn = tab.locator('button[aria-label="Скачать"]').first();
+            if (await dlBtn.count() > 0) {
+                const [download] = await Promise.all([
+                    tab.waitForEvent("download", {timeout: 20000}),
+                    dlBtn.click()
+                ]);
+                const rawName = download.suggestedFilename() || "protocol.pdf";
+                const fname = rawName.split(/[\\/]/).pop() || "protocol.pdf";
+                savedPdf = saveDir + "/" + (fname.startsWith("protocol_") ? fname : "protocol_" + fname);
+                await download.saveAs(savedPdf);
+            }
+        }
+        await tab.getByRole("tab", {name: "Информация о победителях"}).click();
+        await tab.waitForTimeout(1800);
+        const winners = await tab.locator("tbody tr").allInnerTexts();
+        return {protocols, winners, saved_pdf: savedPdf};
+    } finally {
+        await tab.close();
+    }
+}
+"""
+
+
+def parse_protocol_bids(text):
+    bids = []
+    # Match Russian section rows: rank, supplier, 12-digit BIN/IIN, unit price, anti-dumping, total, datetime
+    ru_idx = text.find("Потенциальными поставщиками представлены следующие ценовые предложения")
+    section = text[ru_idx:] if ru_idx != -1 else text
+    pattern = re.compile(
+        r"(?m)^\s*(\d+)\s+(.+?)\s+(\d{12})\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2})"
+    )
+    for m in pattern.finditer(section):
+        bids.append({
+            "rank": int(m.group(1)),
+            "supplier": re.sub(r"\s+", " ", m.group(2)).strip(),
+            "bin": m.group(3),
+            "price_kzt": float(m.group(4)),
+            "antidumping_kzt": float(m.group(5)),
+            "submitted_at": m.group(7),
+        })
+    return bids
+
+
+def cabinet_results(cabinet_ann_id, session, save_dir=None):
+    url = f"{ORIGIN}/cabinet/announcement/{cabinet_ann_id}"
+    resolved_save_dir = None
+    if save_dir is not None:
+        resolved_save_dir = save_dir.resolve()
+        resolved_save_dir.mkdir(parents=True, exist_ok=True)
+    code = (
+        "async page => {"
+        f"const targetUrl = {json.dumps(url)};"
+        f"const saveDir = {json.dumps(str(resolved_save_dir)) if resolved_save_dir else 'null'};"
+        f"return ({CABINET_RESULTS_CODE})(page);"
+        "}"
+    )
+    try:
+        proc = subprocess.run(
+            ["playwright-cli", f"-s={session}", "--raw", "run-code", code],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        res = json.loads(proc.stdout)
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+        sys.exit("Unable to read cabinet results. Run zakup login first.")
+    if isinstance(res, dict) and "error" in res:
+        sys.exit(res["error"])
+    if res.get("saved_pdf"):
+        pdf_path = Path(res["saved_pdf"])
+        txt = extract_text(pdf_path.read_bytes())
+        txt_path = pdf_path.with_suffix(".txt")
+        txt_path.write_text(txt, encoding="utf-8")
+        res["saved_text"] = str(txt_path)
+        res["bids"] = parse_protocol_bids(txt)
+    return res
+
+
+def lot_results(lot_number, announcement=None, cabinet=False, save_protocol=None, session="egov"):
+    try:
+        lot = resolve_lot(lot_number.strip(), announcement)
+        announcement_id = numeric_id(str(lot["announcement_id"]))
+        lot_id = numeric_id(str(lot["id"]))
+        base = f"announcements/{announcement_id}"
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            winners, protocols, contracts = pool.map(public_json, (
+                f"{base}/winners/", f"{base}/protocols/", f"{base}/contracts/",
+            ))
+        winner = next((row for row in winners["result"]
+                       if str(row["lot"]["id"]) == lot_id), None)
+        if winner is None and winners["next"]:
+            sys.exit("Open the announcement to check the full winners list.")
+        if not isinstance(protocols, list) or not isinstance(contracts, list):
+            sys.exit("Unexpected public protocol or contract response.")
+        out = {
+            "announcement_number": str(lot["announcement_number"]).strip(),
+            "lot_number": str(lot["lot_number"]).strip(),
+            "lot_status": lot["status_name"],
+            "results_publication_date": lot["results_publication_date"],
+            "main_winner": winner["main_winner"] if winner else None,
+            "second_winner": winner["second_winner"] if winner else None,
+            "announcement_protocol_count": len(protocols),
+            "announcement_contract_count": len(contracts),
+            "url": f"{ORIGIN}/announcement/{announcement_id}#lot-{lot_id}",
+        }
+        if cabinet or save_protocol is not None:
+            cab_id = numeric_id(str(lot["announcement_number"]).strip().split("-")[0])
+            out["cabinet"] = cabinet_results(cab_id, session, save_protocol)
+        print(json.dumps(out, ensure_ascii=False))
+    except (URLError, TimeoutError):
+        sys.exit("The public Zakup API is unavailable. Try again or open the lot in the portal.")
+    except ValueError as error:
+        sys.exit(str(error) or "Unexpected public Zakup response. Verify the lot in the portal.")
+    except (argparse.ArgumentTypeError, KeyError, TypeError):
+        sys.exit("Unexpected public Zakup response. Verify the lot in the portal.")
+
+
+def session_name(value):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", value):
+        raise argparse.ArgumentTypeError("invalid Playwright session name")
+    return value
+
+
+def platform_name(value):
+    normalized = value.strip().lower()
+    aliases = {
+        "gov": "gov",
+        "goszakup": "gov",
+        "zakup": "gov",
+        "samruk": "samruk",
+        "samruk-kazyna": "samruk",
+        "sk": "samruk",
+        "eurasiantech": "eurasiantech",
+        "eurasiantech-tender": "eurasiantech",
+        "et": "eurasiantech",
+    }
+    if normalized not in aliases:
+        raise argparse.ArgumentTypeError("expected 'gov', 'samruk', or 'eurasiantech'")
+    return aliases[normalized]
+
+
+def positive_limit(value):
+    if not value.isascii() or not value.isdigit() or len(value) > 3 or not 1 <= int(value) <= 100:
+        raise argparse.ArgumentTypeError("expected a value from 1 to 100")
+    return int(value)
+
+
+def tcp_open(host, port, timeout=1.0):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def preflight(args):
+    user = getpass.getuser()
+    roots = [Path("/run/media") / user, Path("/media") / user]
+    keyfile = next(
+        (key for root in roots for key in root.glob("**/keepassxc.keyx") if key.is_file()),
+        None,
+    )
+    session_open = False
+    try:
+        raw = subprocess.run(
+            ["playwright-cli", "--json", "list"],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout
+        sessions = json.loads(raw)
+        session_open = any(
+            item["name"] == args.session and item["status"] == "open"
+            for item in sessions.get("browsers", [])
+        )
+    except (FileNotFoundError, subprocess.SubprocessError, ValueError):
+        session_open = False
+
+    report = {
+        "session": args.session,
+        "playwright_session_open": session_open,
+        "cryptosocket_ws": tcp_open("127.0.0.1", 6126),
+        "cryptosocket_wss": tcp_open("127.0.0.1", 6127),
+        "ncalayer": tcp_open("127.0.0.1", 13579),
+        "p12_exists": args.p12.is_file() if args.p12 is not None else None,
+        "keepass_db_exists": (Path.home() / "Documents/Passwords.kdbx").is_file(),
+        "keepass_keyfile": str(keyfile) if keyfile else None,
+    }
+    print(json.dumps(report, ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("preflight", help="verify local signing services, USB keyfile, and session")
+    check.add_argument("--session", type=session_name, default="egov")
+    check.add_argument("--p12", type=Path, default=None, help="optional path to local .p12 certificate to verify")
+    search = commands.add_parser("search", help="print the lot search URL")
+    search.add_argument("query", help="lot keyword or phrase")
+    search.add_argument("--platform", type=platform_name, default="gov",
+                        help="procurement platform: gov (default), samruk, or eurasiantech")
+    search.add_argument("--tab", choices=list(ET_TABS), default=None,
+                        help="eurasiantech listing tab: active, archive, canceled (default: active)")
+    find = commands.add_parser("find", help="list lots accepting bids")
+    find.add_argument("keywords", nargs="*", help="search terms (default: website procurement on gov, all active on eurasiantech)")
+    find.add_argument("--platform", type=platform_name, default="gov",
+                      help="procurement platform: gov (default), samruk, or eurasiantech")
+    find.add_argument("--tab", choices=list(ET_TABS), default=None,
+                      help="eurasiantech listing tab: active, archive, canceled (default: active)")
+    find.add_argument("--limit", type=positive_limit, default=5, help="maximum lots (default: 5)")
+    find.add_argument("--workspace", type=Path, help="procurement workspace with selecting, lost and giveup")
+    find.add_argument("--per-keyword", action="store_true", help="apply the limit to each keyword")
+    find.add_argument("--stream", action="store_true", help="emit unique JSON Lines as queries finish; implies --per-keyword")
+    find.add_argument("--strict", action="store_true",
+                      help="keep only lots whose title contains every word of a keyword phrase")
+    find.add_argument("--new", action="store_true", help="also skip lots already being reviewed or tracked")
+    find.add_argument("--no-prune", action="store_true",
+                      help="skip auto-moving expired or invalid selecting/ items to giveup/")
+    find.add_argument("--max-budget", type=lambda value: int(numeric_id(value)),
+                      metavar="KZT", help="maximum lot budget in KZT")
+    prune = commands.add_parser("prune", help="move expired or invalid selecting/ items to giveup/")
+    prune.add_argument("--workspace", type=Path, help="procurement workspace with selecting, lost and giveup")
+    prune.add_argument("--dry-run", action="store_true", help="show what would be moved without modifying files")
+    prune.add_argument("--json", action="store_true", help="output JSON report")
+    brief = commands.add_parser("brief", help="show public lot details and official document links")
+    brief.add_argument("lot", help="published lot number (or eurasiantech purchase ID/number/URL)")
+    brief.add_argument("--platform", type=platform_name, default="gov",
+                       help="procurement platform: gov (default) or eurasiantech")
+    brief.add_argument("--tab", choices=list(ET_TABS), default=None,
+                       help="eurasiantech listing tab to search (default: active, then archive/canceled)")
+    brief.add_argument("--announcement", help="disambiguate repeated announcements, e.g. 18047647-2")
+    brief.add_argument("--text", choices=["spec", "contract"], help="extract DOCX or PDF text")
+    brief.add_argument("--save", type=Path, help="download spec/contract files and extract .txt into DIR")
+    results = commands.add_parser("results", help="look up public or cabinet award results by lot number")
+    results.add_argument("lot", help="published lot number, e.g. 89253234-ЗЦП1")
+    results.add_argument("--announcement", help="disambiguate repeated announcements")
+    results.add_argument("--cabinet", action="store_true", help="also read authenticated cabinet protocols/winners")
+    results.add_argument("--save-protocol", type=Path, help="download protocol PDF/TXT and parse bidder table into DIR")
+    results.add_argument("--session", type=session_name, default="egov")
+    status = commands.add_parser("status", help="read the persisted application status")
+    status.add_argument("announcement", type=numeric_id, help="numeric URL ID (omit the -1 suffix)")
+    status.add_argument("application", type=numeric_id)
+    status.add_argument("--session", type=session_name, default="egov")
+    signin = commands.add_parser("login", help="sign in using KeePassXC and a local certificate")
+    signin.add_argument("--session", type=session_name, default="egov")
+    signin.add_argument("--p12", type=Path, default=None, help="path to local .p12 certificate (required)")
+    signin.add_argument("--certificate-entry", default="/eGov")
+    signin.add_argument("--portal-entry", default="/zakup")
+    signin.add_argument("--account-type", choices=["ENTREPRENEUR", "INDIVIDUAL"],
+                        default="ENTREPRENEUR")
+    args = parser.parse_args()
+    if args.command == "preflight":
+        preflight(args)
+    elif args.command == "login":
+        login(args)
+    elif args.command == "status":
+        application_status(args)
+    elif args.command == "results":
+        lot_results(args.lot, args.announcement, args.cabinet, args.save_protocol, args.session)
+    elif args.command == "prune":
+        workspace = args.workspace or procurement_workspace()
+        if args.workspace is not None and not workspace.is_dir():
+            sys.exit(f"Procurement workspace does not exist: {workspace}")
+        if workspace is None:
+            sys.exit("No procurement workspace found. Pass --workspace DIR.")
+        report = prune_selecting(workspace, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            verb = "Would move" if args.dry_run else "Moved"
+            for item in report["moved"]:
+                print(f"{verb} selecting/{Path(item['dir']).name} -> giveup/{Path(item['dest']).name} ({item['reason']})")
+            for item in report["errors"]:
+                print(f"Error checking selecting/{Path(item['dir']).name}: {item['reason']}", file=sys.stderr)
+            suffix = " (dry-run)" if args.dry_run else ""
+            print(
+                f"Prune{suffix}: {len(report['moved'])} moved, "
+                f"{len(report['kept'])} kept, {len(report['errors'])} errors."
+            )
+    elif args.command in ("find", "brief"):
+        if args.platform != "eurasiantech" and args.tab is not None:
+            parser.error("--tab is only supported with --platform eurasiantech")
+        if args.command == "brief" and args.platform == "samruk":
+            parser.error("use 'tenders inspect --lot <LOT_ID>' for Samruk-Kazyna lots")
+        if args.command == "brief" and args.platform == "eurasiantech":
+            unsupported = [
+                flag for flag, val in (("--text", args.text), ("--save", args.save), ("--announcement", args.announcement))
+                if val is not None
+            ]
+            if unsupported:
+                parser.error(
+                    f"{', '.join(unsupported)} not supported with --platform eurasiantech "
+                    "(specs and documents require authenticated browser login)"
+                )
+        try:
+            if args.command == "find":
+                if args.platform == "samruk":
+                    if not args.keywords:
+                        parser.error("--platform samruk requires at least one keyword (or use 'tenders discover')")
+                    samruk_script = Path(__file__).resolve().parent / "samruk-search.py"
+                    cmd = [str(samruk_script), "--limit", str(args.limit)]
+                    if args.stream:
+                        cmd.append("--stream")
+                    cmd.extend(["--", *args.keywords])
+                    raise SystemExit(subprocess.run(cmd, check=False).returncode)
+                workspace = args.workspace or procurement_workspace()
+                if args.workspace is not None and not workspace.is_dir():
+                    sys.exit(f"Procurement workspace does not exist: {workspace}")
+                if args.platform == "eurasiantech":
+                    et_find_lots(
+                        args.keywords, args.limit, workspace, args.new, args.max_budget,
+                        args.strict, args.per_keyword or args.stream, args.stream, args.tab or "active",
+                    )
+                else:
+                    if not args.no_prune and workspace is not None:
+                        pruned = prune_selecting(workspace)
+                        for item in pruned["moved"]:
+                            print(
+                                f"Auto-moved selecting/{Path(item['dir']).name} -> "
+                                f"giveup/{Path(item['dest']).name} ({item['reason']})",
+                                file=sys.stderr,
+                            )
+                    find_lots(args.keywords, args.limit, workspace, args.new, args.max_budget, args.strict, args.per_keyword or args.stream, args.stream)
+            else:
+                if args.platform == "eurasiantech":
+                    et_brief_purchase(args.lot, args.tab)
+                else:
+                    brief_lot(args.lot, args.text, args.announcement, args.save)
+        except (URLError, TimeoutError):
+            sys.exit("Public Zakup data could not be loaded. Retry or use zakup search.")
+        except ValueError as error:
+            sys.exit(str(error) or "Could not read the public response or attachment. Verify it in the portal.")
+        except (argparse.ArgumentTypeError, KeyError, TypeError, BadZipFile,
+                ElementTree.ParseError, subprocess.SubprocessError):
+            sys.exit("Could not read the public response or attachment. Verify it in the portal.")
+        except OSError as error:
+            sys.exit(f"Could not read the local archive or extraction tool: {error}")
+    else:
+        if args.platform != "eurasiantech" and args.tab is not None:
+            parser.error("--tab is only supported with --platform eurasiantech")
+        if args.platform == "eurasiantech":
+            print(et_search_url(args.query, tab=args.tab or "active"))
+        elif args.platform == "samruk":
+            params = urlencode({"tabs": "lot", "q": args.query, "adst": "PUBLISHED", "lst": "PUBLISHED", "page": 1})
+            print(f"https://zakup.sk.kz/#/ext?{params}")
+        else:
+            params = urlencode({"limit": 20, "q": args.query, "system_id__in": "1__2__3__6__7"})
+            print(f"{ORIGIN}/home/lots?{params}")
+
+
+if __name__ == "__main__":
+    main()
