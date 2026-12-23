@@ -1,4 +1,5 @@
-"""Convert public Samruk responses into stable tender records."""
+"""Convert public Samruk-Kazyna responses into stable tender records."""
+
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -14,7 +15,6 @@ METHODS = {
     "ZCPD": "Запрос ценовых предложений на понижение",
     "IO": "Из одного источника",
 }
-# Filter values from the public portal's advert status selector.
 ADVERT_FILTERS = (
     "ALL", "PUBLISHED", "PROPOSED", "PUBLISHED_SUPPLEMENT", "PROPOSED_SUPPLEMENT",
     "PUBLISHED_AUCTION", "AUCTION", "PURCHASING_APPROVE", "DISCUSSION_PUBLISHED",

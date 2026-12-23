@@ -1,4 +1,5 @@
 """Manage reusable public Firefox sessions and bounded Samruk queries."""
+
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -7,7 +8,8 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from samruk_records import ORIGIN
+from platforms.samruk.records import ORIGIN
+from zakup_core.errors import BrowserUnavailableError, PortalParseError
 
 BROWSER_SEARCH = Path(__file__).with_name("samruk-browser.js").read_text(encoding="utf-8")
 
@@ -46,18 +48,27 @@ def browser_search(session, *, keywords=(), limit=20, all_status=False, works_on
     }
     javascript = BROWSER_SEARCH.replace("SEARCH_CONFIG", json.dumps(config))
     command, directory = session
-    # This cap also covers body parsing, page cleanup and pathological pagination.
     output = call_browser(command, ["run-code", javascript, "--raw"], directory, max(75, response_timeout * 2 + 25))
-    result = json.loads(output)
+    try:
+        result = json.loads(output)
+    except ValueError as exc:
+        raise PortalParseError("Samruk-Kazyna returned non-JSON browser output", platform="samruk") from exc
     if not isinstance(result, dict) or not isinstance(result.get("rows"), list):
-        raise ValueError("Samruk-Kazyna returned unexpected result data")
+        raise PortalParseError("Samruk-Kazyna returned unexpected result data", platform="samruk")
     return result
 
 
 def call_browser(command, args, directory, timeout):
-    result = subprocess.run(
-        command + args, cwd=directory, capture_output=True, text=True, timeout=timeout
-    )
+    try:
+        result = subprocess.run(
+            command + args, cwd=directory, capture_output=True, text=True, timeout=timeout
+        )
+    except FileNotFoundError as exc:
+        raise BrowserUnavailableError(
+            "playwright-cli is required for Samruk-Kazyna search.",
+            platform="samruk",
+            hint="Install playwright-cli and Firefox browser support.",
+        ) from exc
     if result.returncode:
         output = result.stderr.strip() or result.stdout.strip()
         raise RuntimeError(output[-500:] or f"playwright-cli exited with code {result.returncode}")

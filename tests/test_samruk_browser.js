@@ -3,7 +3,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'samruk-browser.js'), 'utf8');
+const source = fs.readFileSync(
+    path.join(__dirname, '..', 'scripts', 'platforms', 'samruk', 'samruk-browser.js'),
+    'utf8'
+);
 
 test('awaits lot body before closing and retains earlier rows when body stalls', async () => {
     const config = {

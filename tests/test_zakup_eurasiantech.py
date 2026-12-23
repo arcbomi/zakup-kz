@@ -14,7 +14,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import zakup_eurasiantech as et  # noqa: E402
+from platforms.eurasiantech import client as et  # noqa: E402
+from zakup_core.errors import PartialSearchFailureError, PortalParseError  # noqa: E402
 
 SAMPLE_PURCHASES_HTML = """
 <!doctype html>
@@ -121,7 +122,7 @@ class EurasiantechParserTests(unittest.TestCase):
         self.assertNotIn("X-Requested-With", et.HEADERS)
 
     def test_parse_listing_html_rejects_page_without_grid(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaises(PortalParseError):
             et.parse_listing_html("<html><body>Login required</body></html>", tab="active")
 
     def test_normalize_identifier_rejects_zeros_and_preserves_auction_kind(self):
@@ -137,15 +138,17 @@ class EurasiantechFindAndBriefTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.workspace = Path(self.tmpdir.name)
-        for folder in ("selecting", "lost", "giveup"):
+        for folder in ("1_selecting", "3_lost", "1_giveup"):
             (self.workspace / folder).mkdir()
 
     def tearDown(self):
         self.tmpdir.cleanup()
 
     def test_find_lots_filters_expired_strict_budget_and_workspace(self):
-        # Exclude 87193 via giveup markdown file.
-        (self.workspace / "giveup" / "skip.md").write_text(
+        # Exclude 87193 via giveup.md inside a lot folder.
+        lot_dir = self.workspace / "1_giveup" / "et-87193_tires"
+        lot_dir.mkdir()
+        (lot_dir / "giveup.md").write_text(
             "Declined https://eurasiantech-tender.kz/Purchase/Index/87193\n",
             encoding="utf-8",
         )
@@ -167,7 +170,7 @@ class EurasiantechFindAndBriefTests(unittest.TestCase):
         results = json.loads(out.getvalue())
         self.assertEqual([item["id"] for item in results], ["87350"])
 
-    def test_find_lots_stream_and_partial_failure_exits_2(self):
+    def test_find_lots_stream_and_partial_failure_raises_exit_2(self):
         def fake_open(keyword, tab="active", max_budget=None, page_size=100, max_pages=10):
             if keyword == "bad":
                 raise URLError("network down")
@@ -178,7 +181,7 @@ class EurasiantechFindAndBriefTests(unittest.TestCase):
         err = io.StringIO()
         with patch.object(et, "open_purchases", side_effect=fake_open):
             with redirect_stdout(out), redirect_stderr(err):
-                with self.assertRaises(SystemExit) as ctx:
+                with self.assertRaises(PartialSearchFailureError) as ctx:
                     et.find_lots(
                         keywords=["реле", "bad"],
                         limit=5,
@@ -190,9 +193,8 @@ class EurasiantechFindAndBriefTests(unittest.TestCase):
                         stream=True,
                         tab="active",
                     )
-        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(ctx.exception.exit_code, 2)
         lines = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
-        # Expired 87001 is excluded on active tab; 87193 and 87350 remain.
         self.assertEqual({item["id"] for item in lines}, {"87193", "87350"})
         self.assertIn("Incomplete search: 1 of 2 queries failed.", err.getvalue())
 
@@ -220,8 +222,8 @@ class EurasiantechFindAndBriefTests(unittest.TestCase):
 
     def test_tracked_eurasiantech_handles_none_and_ignores_gov_folders(self):
         self.assertEqual(et.tracked_eurasiantech(None, True), (set(), set()))
-        (self.workspace / "lost" / "18047647-1_gov_tender").mkdir()
-        (self.workspace / "lost" / "et-87350_relay").mkdir()
+        (self.workspace / "3_lost" / "18047647-1_gov_tender").mkdir()
+        (self.workspace / "3_lost" / "et-87350_relay").mkdir()
         lots, anns = et.tracked_eurasiantech(self.workspace, False)
         self.assertIn("87350", lots)
         self.assertNotIn("18047647", lots)

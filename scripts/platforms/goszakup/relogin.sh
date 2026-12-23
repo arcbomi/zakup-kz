@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Headless re-login helper for unified zakup.gov.kz SSO.
-# Delegates to `zakup login`, which reads credentials from KeePassXC via memory
+# Delegates to `zakup-goszakup login`, which reads credentials from KeePassXC via memory
 # files (no hardcoded paths, personal certificates, or plaintext passwords).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+BIN_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 P12="${ZAKUP_P12:-}"
 HAS_P12_ARG=0
 
@@ -20,7 +21,7 @@ if [ "$HAS_P12_ARG" -eq 0 ]; then
         echo "Or export ZAKUP_P12=/path/to/cert.p12 before running." >&2
         exit 2
     fi
-    exec "$SCRIPT_DIR/zakup" login --p12 "$P12" "$@"
+    exec "$BIN_DIR/zakup-goszakup" login --p12 "$P12" "$@"
 fi
 
-exec "$SCRIPT_DIR/zakup" login "$@"
+exec "$BIN_DIR/zakup-goszakup" login "$@"

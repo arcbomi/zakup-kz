@@ -1,21 +1,28 @@
 """Public EurasianTech-Tender (eurasiantech-tender.kz) search and summaries."""
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from html.parser import HTMLParser
 from http.client import HTTPException
 import json
+from pathlib import Path
 import re
 import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from zoneinfo import ZoneInfo
 
-from zakup_public import tracked_lots
+from zakup_core.errors import (
+    PartialSearchFailureError,
+    PortalParseError,
+    ZakupError,
+    classify_network_error,
+)
+from zakup_core.keywords import apply_keyword_filters, format_filter_summary
+from zakup_core.workspace import ALMATY, state_dirs_for_read, tracked_lots
 
 ORIGIN = "https://eurasiantech-tender.kz"
-ALMATY = ZoneInfo("Asia/Almaty")
 TABS = {
     "active": ("/Home/Purchases", "Опубликован"),
     "archive": ("/Home/Arhiv", "Завершен"),
@@ -57,12 +64,12 @@ def fetch_html(url):
                 return response.read().decode("utf-8", errors="replace")
         except HTTPError as error:
             if error.code not in (429, 500, 502, 503, 504):
-                raise
+                raise classify_network_error(error, platform="eurasiantech") from error
             last_error = error
         except (URLError, TimeoutError, HTTPException, OSError) as error:
             last_error = error
         time.sleep(2)
-    raise last_error
+    raise classify_network_error(last_error, platform="eurasiantech") from last_error
 
 
 def parse_amount(raw):
@@ -197,7 +204,10 @@ def parse_listing_html(html_text, tab="active"):
     parser.feed(html_text)
     parser.close()
     if not parser.found_grid:
-        raise ValueError("eurasiantech listing grid not found (unexpected or login page)")
+        raise PortalParseError(
+            "eurasiantech listing grid not found (unexpected or login page)",
+            platform="eurasiantech",
+        )
 
     items = []
     for href, cells in parser.rows:
@@ -240,20 +250,37 @@ def parse_listing_html(html_text, tab="active"):
 
 
 def tracked_eurasiantech(workspace, include_selecting):
-    if not workspace or not workspace.is_dir():
+    if not workspace or not Path(workspace).is_dir():
         return set(), set()
+    workspace = Path(workspace)
     excluded_lots, excluded_announcements = tracked_lots(workspace, include_selecting)
-    for record in (workspace / "giveup").glob("*.md"):
-        if not record.is_file():
-            continue
-        text = record.read_text(encoding="utf-8", errors="ignore")
-        for match in ID_FROM_HREF_RE.finditer(text):
-            excluded_lots.add(match.group(2))
-        for match in re.finditer(r"\b000[0-9]{6}\b", text):
-            excluded_announcements.add(match.group(0))
-    directories = [workspace / "lost"]
+
+    for giveup_dir in state_dirs_for_read(workspace, "1_giveup"):
+        for record in giveup_dir.glob("*.md"):
+            if not record.is_file():
+                continue
+            text = record.read_text(encoding="utf-8", errors="ignore")
+            for match in ID_FROM_HREF_RE.finditer(text):
+                excluded_lots.add(match.group(2))
+            for match in re.finditer(r"\b000[0-9]{6}\b", text):
+                excluded_announcements.add(match.group(0))
+        for entry in giveup_dir.glob("*/"):
+            if not entry.is_dir():
+                continue
+            note = entry / "giveup.md"
+            if note.is_file():
+                text = note.read_text(encoding="utf-8", errors="ignore")
+                for match in ID_FROM_HREF_RE.finditer(text):
+                    excluded_lots.add(match.group(2))
+                for match in re.finditer(r"\b000[0-9]{6}\b", text):
+                    excluded_announcements.add(match.group(0))
+
+    directories = []
+    for state in ("1_giveup", "3_lost", "2_submitted", "3_won"):
+        directories.extend(state_dirs_for_read(workspace, state))
     if include_selecting:
-        directories.extend([workspace / "selecting", workspace])
+        directories.extend(state_dirs_for_read(workspace, "1_selecting"))
+        directories.append(workspace)
     for directory in directories:
         for entry in directory.glob("*/"):
             match = re.match(r"^(?:et[-_]([0-9]{5,9})|(000[0-9]{6}))(?:\b|_)", entry.name, re.I)
@@ -293,8 +320,20 @@ def open_purchases(keyword, tab="active", max_budget=None, page_size=100, max_pa
     return items
 
 
-def find_lots(keywords, limit, workspace, new_only, max_budget,
-              strict=False, per_keyword=False, stream=False, tab="active"):
+def find_lots(
+    keywords,
+    limit,
+    workspace,
+    new_only,
+    max_budget,
+    strict=False,
+    per_keyword=False,
+    stream=False,
+    tab="active",
+    *,
+    keyword_sets=None,
+    no_filters=False,
+):
     excluded_lots, excluded_announcements = tracked_eurasiantech(workspace, new_only)
     now = datetime.now(ALMATY)
     candidates = {}
@@ -302,6 +341,8 @@ def find_lots(keywords, limit, workspace, new_only, max_budget,
     matches_by_keyword = {}
     failures = []
     emitted = set()
+    active_sets = [] if no_filters else list(keyword_sets or ())
+    filtered_out = []
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         searches = {
@@ -313,7 +354,7 @@ def find_lots(keywords, limit, workspace, new_only, max_budget,
             keyword = searches[search]
             try:
                 rows = search.result()
-            except (URLError, TimeoutError, HTTPException, OSError) as error:
+            except (ZakupError, URLError, TimeoutError, HTTPException, OSError) as error:
                 failures.append(error)
                 print(f"Search for {keyword!r} failed: {error}", file=sys.stderr)
                 continue
@@ -333,6 +374,11 @@ def find_lots(keywords, limit, workspace, new_only, max_budget,
                     title_words = set(re.findall(r"\w+", (item["title"] or "").casefold()))
                     if not set(re.findall(r"\w+", keyword.casefold())) <= title_words:
                         continue
+                if active_sets:
+                    _, dropped = apply_keyword_filters([item], active_sets, now=now)
+                    if dropped:
+                        filtered_out.extend(dropped)
+                        continue
                 matches_by_keyword[keyword].add(item["id"])
                 sort_key = (item["deadline_almaty"] or "9999-12-31T23:59:59+05:00", item["id"])
                 candidates[item["id"]] = (sort_key, item)
@@ -344,10 +390,13 @@ def find_lots(keywords, limit, workspace, new_only, max_budget,
                         print(json.dumps(candidates[key][1], ensure_ascii=False), flush=True)
                 print(f"{keyword!r}: {len(matches)} results", file=sys.stderr, flush=True)
 
+    if filtered_out:
+        print(format_filter_summary(filtered_out), file=sys.stderr)
+
     if failures:
         print(f"Incomplete search: {len(failures)} of {len(searches)} queries failed.", file=sys.stderr)
         if len(failures) == len(searches):
-            raise failures[0]
+            raise classify_network_error(failures[0], platform="eurasiantech")
 
     if per_keyword:
         selected = set()
@@ -358,14 +407,15 @@ def find_lots(keywords, limit, workspace, new_only, max_budget,
         ordered = sorted(candidates.values(), key=lambda entry: entry[0])[:limit]
 
     if not ordered and not failures:
-        print(
-            f"No eurasiantech-tender.kz items match in tab '{tab}'.",
-            file=sys.stderr,
-        )
+        print(f"No eurasiantech-tender.kz items match in tab '{tab}'.", file=sys.stderr)
     if not stream:
         print(json.dumps([item for _, item in ordered], ensure_ascii=False))
     if failures:
-        sys.exit(2)
+        raise PartialSearchFailureError(
+            f"Incomplete search: {len(failures)} of {len(searches)} queries failed.",
+            platform="eurasiantech",
+            details={"failed": len(failures), "total": len(searches)},
+        )
 
 
 def _normalize_identifier(identifier):
@@ -382,13 +432,15 @@ def _normalize_identifier(identifier):
 def resolve_purchase(identifier, tab=None):
     target, _ = _normalize_identifier(identifier)
     tabs_to_check = [tab] if tab else ["active", "archive", "canceled"]
-    # First try searching by identifier directly (matches announcement number like 000073312).
     for current_tab in tabs_to_check:
         rows = open_purchases(target, tab=current_tab, page_size=100, max_pages=2)
         for item in rows:
-            if item["id"] == target or item["announcement"] == target or item["announcement"].lstrip("0") == target.lstrip("0"):
+            if (
+                item["id"] == target
+                or item["announcement"] == target
+                or item["announcement"].lstrip("0") == target.lstrip("0")
+            ):
                 return item
-    # If caller passed an internal Purchase/Index/{id}, scan first pages of public listings.
     for current_tab in tabs_to_check:
         rows = open_purchases("", tab=current_tab, page_size=500, max_pages=1 if current_tab != "active" else 2)
         for item in rows:
