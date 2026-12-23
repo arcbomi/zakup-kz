@@ -1,0 +1,52 @@
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  leak-check:
+    name: Secret & Sensitive File Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Block sensitive files and runtime logs
+        run: |
+          set -euo pipefail
+          forbidden=$(git ls-files \
+            | grep -E '(^|/)\.playwright-cli/|\.log$|\.kdbx$|\.keyx$|\.p12$|\.pfx$|\.pem$|\.key$|\.jks$|\.keystore$|\.ppk$|\.har$|(^\.?|/\.)env(\.|$)|(^|/)(id_rsa|id_ed25519)(\.|$)|(^|/)([^/]*storageState[^/]*|[^/]*cookies[^/]*|credentials|[^/]*service-account[^/]*|token)\.json$' \
+            | grep -vE '(^|/)\.env(\.[^/]+)?\.(example|sample|template)$' || true)
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden sensitive files are tracked in git:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+      - name: Check for live query-string auth tokens
+        run: |
+          set -euo pipefail
+          hits=$(git grep -nIE '(auth_token|access_token|id_token|refresh_token)=[A-Za-z0-9._-]{16,}|sso/callback\?code=[A-Za-z0-9._-]{16,}' -- ':!.github/workflows/security-audit.yml' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::Potential live auth/SSO token found in tracked files:"
+            echo "$hits"
+            exit 1
+          fi
