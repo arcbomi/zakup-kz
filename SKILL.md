@@ -28,7 +28,7 @@ Primary commands:
 Core workflow:
 1. Validate/refine root 'keywords/*.yaml' ('zakup keywords list|validate|learn') linked via 'keyword_sets:' in '<platform>/1_selecting/selecting.md'.
 2. Discover lots with 'zakup-goszakup', 'zakup-samruk', or 'zakup-eurasiantech'; check '1_giveup/' before recommending.
-3. On 'find a zakup', run 'zakup-goszakup brief <lot> --save <dir>/docs', 'zakup scan-docs <dir>', read full spec and draft contract, and run 'zakup-goszakup benchmark' before delivering a bid-ready brief.
+3. For active matches on ALL platforms (Goszakup, Samruk-Kazyna, EurasianTech-Tender), ALWAYS fetch and inspect the technical specification/docs and run 'zakup scan-docs' before reporting or judging relevance (never stop at title-only results or 'auth_required: true' on EurasianTech-Tender; sign in via EPZ SSO in 'playwright-cli -s=egov' to download and read the tech spec). For Goszakup briefs, run 'zakup-goszakup brief <lot> --save <dir>/docs', read the full spec and draft contract, and run 'zakup-goszakup benchmark' before delivering a bid-ready brief.
 4. Check tariffs, security, eligibility, and tax debt freshness before committing.
 5. For authorized gov bids, run 'preflight', encrypt price (CryptoSocket), sign (NCALayer), publish, verify via 'status', and check awards via 'results'.
 
@@ -37,6 +37,7 @@ Guardrails:
 2. Numbered workspace layout and folder-only rule: '1_selecting/' (with 'selecting.md'), '1_giveup/', '2_submitted/', '3_won/', '3_lost/' plus root 'keywords/*.yaml'. Every lot MUST be a folder (never loose '<ann>.md' files); 'prune'/'move' writes 'giveup.md' inside the lot folder. Active valid lots move to '1_giveup/' only after explicit user decline. Update 'memory.md' and 'todo.md' on every verified change.
 3. Auth and secrets: reuse 'playwright-cli -s=egov' (Firefox; no Chrome MCP) and verify supplier identity first. Query KeePassXC at runtime for portal/cert entries and '.p12' paths; never hardcode company names, workspace paths, or cert filenames, never log secrets, and never scan '/'.
 4. Errors and recovery: all CLIs emit typed 'ZakupError' codes ('--json' for structured stderr). Exit 2 ('PARTIAL_SEARCH_FAILURE') means partial search: retry failed queries only and never claim no tenders. Never rank by title alone.
+5. Self-healing CLI and skill: if you hit any portal, auth, parser, or CLI issue or manual gap (such as missing login/download automation or a broken HTML selector), immediately patch the relevant script under 'scripts/' and update 'SKILL.md'/'references/' in '<skill-dir>/' (following 'skill-optimizer'), verify/test the fix, and run a read-only audit before finishing.
 
 References (read only what the current step needs):
 1. [CLIs and error codes](references/errors-and-cli.md): per-platform CLIs, common flags, all typed 'ZakupError' codes and exit codes.
